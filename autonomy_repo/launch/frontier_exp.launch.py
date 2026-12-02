@@ -28,7 +28,12 @@ def generate_launch_description():
                     package="asl_tb3_driver",
                     executable="detector.py",
                     name="rudolph_detector",
-                    parameters=[{"target_class": "teddy bear", "republish_img": False}],
+                    parameters=[{
+                        # Course driver versions use either a string or a string array.
+                        "target_class": "teddy bear",
+                        "target_classes": ["teddy bear"],
+                        "republish_img": False,
+                    }],
                     remappings=[("/image", "/rudolph_image"), ("/detector_bool", "/rudolph_detected")],
                 ),
             ],

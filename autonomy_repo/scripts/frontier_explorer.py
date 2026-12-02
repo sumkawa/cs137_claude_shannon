@@ -41,14 +41,14 @@ class FrontierExplorer(Node):
         # parameters
         self.declare_parameter("window_size", 13)       # frontier window side length [cells]
         self.declare_parameter("min_goal_dist", 0.2)    # allow nearby frontiers on the initial map [m]
-        self.declare_parameter("fail_radius", 0.5)      # skip frontiers near goals that failed [m]
+        self.declare_parameter("fail_radius", 0.2)      # skip frontiers near goals that failed [m]
 
         self.occupancy = None
         self.state = None
         self.goal_active = False
-        self.done = False
+        self.last_goal = None
         self.failed_goals = []
-        self.failed_goal_timeout = 30.0
+        self.failed_goal_timeout = 8.0
 
         self.map_sub = self.create_subscription(OccupancyGrid, "/map", self.map_callback, 10)
         self.state_sub = self.create_subscription(TurtleBotState, "/state", self.state_callback, 10)
@@ -67,20 +67,22 @@ class FrontierExplorer(Node):
             window_size=9,
             probs=msg.data,
         )
-        self.done = False
 
     def state_callback(self, msg: TurtleBotState) -> None:
         self.state = msg
 
     def nav_success_callback(self, msg: Bool) -> None:
-        if not msg.data and self.last_goal is not None:
-            self.get_logger().warn("Navigation failed, trying a different frontier")
+        if not self.goal_active:
+            return
+        if not msg.data:
+            self.get_logger().warn(
+                f"Navigation failed for ({self.last_goal[0]:.2f}, {self.last_goal[1]:.2f}); "
+                "trying a different frontier"
+            )
             now = self.get_clock().now().nanoseconds / 1e9
             self.failed_goals.append((self.last_goal, now))
         self.goal_active = False
-        if not self.paused:
-            self.send_next_goal()
-
+        self.last_goal = None
 
     def timer_callback(self) -> None:
         now = self.get_clock().now().nanoseconds / 1e9
@@ -98,12 +100,7 @@ class FrontierExplorer(Node):
             self.get_logger().info("Resuming exploration")
             return
 
-        if self.done and any(
-            now - failed_at >= self.failed_goal_timeout for _, failed_at in self.failed_goals
-        ):
-            self.done = False
-
-        if not self.goal_active and not self.done:
+        if not self.goal_active:
             self.send_next_goal()
 
     def pause_ack_callback(self, msg: Bool) -> None:
@@ -140,9 +137,8 @@ class FrontierExplorer(Node):
         self.get_logger().info("Stop sign detected; requesting 5-second pause")
 
     # ---------------- exploration ----------------
-    def explore(self) -> np.ndarray:
+    def explore(self, window_size: int) -> np.ndarray:
         """Frontier states using the HW4 Problem 2 heuristics."""
-        window_size = self.get_parameter("window_size").value
         kernel = np.ones((window_size, window_size))
         n = float(window_size ** 2)
 
@@ -156,7 +152,7 @@ class FrontierExplorer(Node):
         n_occupied = convolve2d(occupied, kernel, mode="same", boundary="fill", fillvalue=0)
         n_free = convolve2d(free, kernel, mode="same", boundary="fill", fillvalue=0)
 
-        valid = (n_unknown / n >= 0.2) & (n_occupied == 0) & (n_free / n >= 0.3)
+        valid = (free > 0) & (n_unknown / n >= 0.2) & (n_occupied == 0) & (n_free / n >= 0.3)
         rows, cols = np.where(valid)
         return self.occupancy.grid2state(np.stack([cols, rows], axis=1))
 
@@ -166,7 +162,6 @@ class FrontierExplorer(Node):
         if not self.cmd_nav_pub.get_subscription_count():
             return
 
-        frontier = self.explore()
         current = np.array([self.state.x, self.state.y])
 
         now = self.get_clock().now().nanoseconds / 1e9
@@ -176,31 +171,38 @@ class FrontierExplorer(Node):
             if now - failed_at < self.failed_goal_timeout
         ]
 
-        # drop frontiers that are too close, or near goals that already failed
-        if len(frontier) > 0:
-            dists = np.linalg.norm(frontier - current, axis=1)
-            keep = dists >= self.get_parameter("min_goal_dist").value
-            for g, _ in self.failed_goals:
-                keep &= np.linalg.norm(frontier - g, axis=1) >= self.get_parameter("fail_radius").value
-            frontier, dists = frontier[keep], dists[keep]
+        window = self.get_parameter("window_size").value
+        min_distance = self.get_parameter("min_goal_dist").value
+        fail_radius = self.get_parameter("fail_radius").value
+        # A narrow passage can fit the navigator's clearance window even when
+        # its walls rule out every candidate under the wider HW4 window.
+        windows = [window]
+        if window > self.occupancy.window_size:
+            windows.append(self.occupancy.window_size)
 
+        for window_size in windows:
+            frontier = self.explore(window_size)
+            distances = np.linalg.norm(frontier - current, axis=1)
+            keep = distances >= min_distance
+            for failed_goal, _ in self.failed_goals:
+                keep &= np.linalg.norm(frontier - failed_goal, axis=1) >= fail_radius
 
+            for index in np.argsort(distances):
+                goal_xy = frontier[index]
+                if not keep[index] or not self.occupancy.is_free(goal_xy):
+                    continue
+                goal = TurtleBotState(x=float(goal_xy[0]), y=float(goal_xy[1]), theta=float(self.state.theta))
+                self.last_goal = goal_xy
+                self.goal_active = True
+                self.cmd_nav_pub.publish(goal)
+                self.get_logger().info(
+                    f"New frontier goal: ({goal.x:.2f}, {goal.y:.2f}), window {window_size}"
+                )
+                return
 
-        if len(frontier) == 0:
-            self.get_logger().info("No usable frontiers: waiting for map update")
-            self.done = True
-            self.last_goal = None
-            return
-
-        goal_xy = frontier[np.argmin(dists)]
-        self.last_goal = goal_xy
-        goal = TurtleBotState(x=float(goal_xy[0]), y=float(goal_xy[1]), theta=float(self.state.theta))
-        self.cmd_nav_pub.publish(goal)
-        self.goal_active = True
-        self.get_logger().info(f"New frontier goal: ({goal.x:.2f}, {goal.y:.2f}), "
-                               f"{len(frontier)} frontier states remaining")
-
-    last_goal = None
+        self.get_logger().info(
+            "No usable frontiers on the current map; retrying", throttle_duration_sec=5.0
+        )
 
 
 def main(args=None):

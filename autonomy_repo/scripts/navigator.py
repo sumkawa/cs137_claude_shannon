@@ -273,6 +273,9 @@ class Navigator(BaseNavigator):
 
     def compute_trajectory_plan(self, state : TurtleBotState, goal : TurtleBotState, occupancy : StochOccupancyGrid2D, resolution : float, horizon : float) -> TrajectoryPlan | None:
         astar = AStar((state.x - horizon, state.y - horizon), (state.x + horizon, state.y + horizon), (state.x, state.y), (goal.x, goal.y), occupancy, resolution)
+        if not astar.is_free(astar.x_goal):
+            self.get_logger().warn("Goal is outside the planning bounds or blocked after snapping to the grid")
+            return None
         if not astar.solve() or len(astar.path) < 2:
             return None
         
