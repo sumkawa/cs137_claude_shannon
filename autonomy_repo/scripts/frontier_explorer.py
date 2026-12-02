@@ -20,19 +20,27 @@ class FrontierExplorer(Node):
     def __init__(self) -> None:
         super().__init__("frontier_explorer")
 
+        self.rudolph_found = False
+        self.paused = False
         self.stop_until = None
         self.detector_sub = self.create_subscription(
             Bool, "/detector_bool", self.detector_callback, 10
+        )
+        self.rudolph_sub = self.create_subscription(
+            Bool, "/rudolph_detected", self.rudolph_callback, 10
         )
         self.sign_clear_since = None
         self.sign_clear_duration = 2.0
 
         self.sign_seen = False
         self.pause_pub = self.create_publisher(Bool, "/exploration_pause", 10)
+        self.pause_ack_sub = self.create_subscription(
+            Bool, "/exploration_pause_ack", self.pause_ack_callback, 10
+        )
         
         # parameters
         self.declare_parameter("window_size", 13)       # frontier window side length [cells]
-        self.declare_parameter("min_goal_dist", 0.5)    # ignore frontiers closer than this [m]
+        self.declare_parameter("min_goal_dist", 0.2)    # allow nearby frontiers on the initial map [m]
         self.declare_parameter("fail_radius", 0.5)      # skip frontiers near goals that failed [m]
 
         self.occupancy = None
@@ -70,46 +78,66 @@ class FrontierExplorer(Node):
             now = self.get_clock().now().nanoseconds / 1e9
             self.failed_goals.append((self.last_goal, now))
         self.goal_active = False
-        if self.stop_until is None:
+        if not self.paused:
             self.send_next_goal()
 
 
     def timer_callback(self) -> None:
         now = self.get_clock().now().nanoseconds / 1e9
 
-        if (self.sign_seen and self.sign_clear_since is not None and now - self.sign_clear_since >= self.sign_clear_duration):
-            self.sign_seen = False
-            self.sign_clear_since = None
-
-        if self.stop_until is not None:
-            now = self.get_clock().now().nanoseconds / 1e9
-            if now < self.stop_until:
+        if self.paused:
+            if self.stop_until is None:
+                self.pause_pub.publish(Bool(data=True))
+                return
+            if self.rudolph_found or now < self.stop_until:
                 return
 
+            self.paused = False
             self.stop_until = None
             self.pause_pub.publish(Bool(data=False))
             self.get_logger().info("Resuming exploration")
+            return
+
+        if self.done and any(
+            now - failed_at >= self.failed_goal_timeout for _, failed_at in self.failed_goals
+        ):
+            self.done = False
 
         if not self.goal_active and not self.done:
             self.send_next_goal()
 
+    def pause_ack_callback(self, msg: Bool) -> None:
+        if msg.data and self.paused and self.stop_until is None:
+            self.stop_until = self.get_clock().now().nanoseconds / 1e9 + 5.0
+
+    def rudolph_callback(self, msg: Bool) -> None:
+        if msg.data and not self.rudolph_found:
+            self.rudolph_found = True
+            self.paused = True
+            self.pause_pub.publish(Bool(data=True))
+            self.get_logger().info("Found Rudolph! Mission complete.")
+
     def detector_callback(self, msg: Bool) -> None:
+        if self.paused:
+            return
         now = self.get_clock().now().nanoseconds / 1e9
 
         if not msg.data:
             if self.sign_clear_since is None:
                 self.sign_clear_since = now
+            elif now - self.sign_clear_since >= self.sign_clear_duration:
+                self.sign_seen = False
             return
 
         self.sign_clear_since = None
 
-        if self.sign_seen or self.stop_until is not None:
+        if self.sign_seen:
             return
 
         self.sign_seen = True
-        self.stop_until = now + 5.0
+        self.paused = True
         self.pause_pub.publish(Bool(data=True))
-        self.get_logger().info("Stop sign detected; pausing for 5 seconds")
+        self.get_logger().info("Stop sign detected; requesting 5-second pause")
 
     # ---------------- exploration ----------------
     def explore(self) -> np.ndarray:
@@ -134,6 +162,8 @@ class FrontierExplorer(Node):
 
     def send_next_goal(self) -> None:
         if self.occupancy is None or self.state is None:
+            return
+        if not self.cmd_nav_pub.get_subscription_count():
             return
 
         frontier = self.explore()

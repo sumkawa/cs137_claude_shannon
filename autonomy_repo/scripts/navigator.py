@@ -2,7 +2,7 @@
 
 import rclpy
 import numpy as np
-from asl_tb3_lib.navigation import BaseNavigator, TrajectoryPlan
+from asl_tb3_lib.navigation import BaseNavigator, NavMode, TrajectoryPlan
 from asl_tb3_lib.math_utils import wrap_angle
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D
@@ -211,6 +211,7 @@ class Navigator(BaseNavigator):
         super().__init__()
         self.exploration_paused = False
         self.pause_sub = self.create_subscription(Bool, "/exploration_pause", self.pause_callback, 10)
+        self.pause_ack_pub = self.create_publisher(Bool, "/exploration_pause_ack", 10)
         self.kp = 2.0 # gain initialization
         self.resume_goal = None
         self.kpx = 2.0
@@ -272,7 +273,7 @@ class Navigator(BaseNavigator):
 
     def compute_trajectory_plan(self, state : TurtleBotState, goal : TurtleBotState, occupancy : StochOccupancyGrid2D, resolution : float, horizon : float) -> TrajectoryPlan | None:
         astar = AStar((state.x - horizon, state.y - horizon), (state.x + horizon, state.y + horizon), (state.x, state.y), (goal.x, goal.y), occupancy, resolution)
-        if not astar.solve() or len(astar.path) < 4:
+        if not astar.solve() or len(astar.path) < 2:
             return None
         
         self.V_prev = 0.0
@@ -280,11 +281,17 @@ class Navigator(BaseNavigator):
         self.t_prev = 0.0
 
         path = np.asarray(astar.path)
-        seg = np.linalg.norm(np.diff(path, axis=0), axis=1)
+        samples = path
+        if len(path) < 4:
+            # A short route still needs four samples for cubic tracking.
+            # Subdivide each segment while keeping every A* waypoint.
+            subdivisions = np.linspace(path[:-1], path[1:], num=3, endpoint=False, axis=1)
+            samples = np.vstack((subdivisions.reshape(-1, 2), path[-1]))
+        seg = np.linalg.norm(np.diff(samples, axis=0), axis=1)
         ts = np.concatenate([[0.0], np.cumsum(seg) / self.v_desired])
 
-        path_x_spline = splrep(ts, path[:, 0], k=3, s=self.spline_alpha)
-        path_y_spline = splrep(ts, path[:, 1], k=3, s=self.spline_alpha)
+        path_x_spline = splrep(ts, samples[:, 0], k=3, s=self.spline_alpha)
+        path_y_spline = splrep(ts, samples[:, 1], k=3, s=self.spline_alpha)
 
         return TrajectoryPlan(
             path=path,
@@ -293,17 +300,32 @@ class Navigator(BaseNavigator):
             duration=ts[-1],
         )
 
+    def replan(self, goal: TurtleBotState) -> None:
+        if self.exploration_paused:
+            self.resume_goal = goal
+            return
+
+        if self.occupancy is None or self.state is None:
+            self.get_logger().warn("Unable to plan: waiting for map and pose")
+            self.nav_success_pub.publish(Bool(data=False))
+            return
+
+        self.switch_mode(NavMode.IDLE)
+        super().replan(goal)
+
     def pause_callback(self, msg: Bool) -> None:
-        if msg.data and not self.exploration_paused:
-            self.exploration_paused = True
-
-            # Only remember a goal if navigation was active.
-            self.resume_goal = self.goal if self.is_planned else None
-
+        if msg.data:
+            if not self.exploration_paused:
+                self.exploration_paused = True
+                if self.mode in (NavMode.ALIGN, NavMode.TRACK):
+                    self.resume_goal = self.goal
+                self.is_planned = False
+                self.switch_mode(NavMode.IDLE)
+                self.get_logger().info("Navigation paused")
             self.stop()
-            self.get_logger().info("Navigation paused")
+            self.pause_ack_pub.publish(Bool(data=True))
 
-        elif not msg.data and self.exploration_paused:
+        elif self.exploration_paused:
             self.exploration_paused = False
             self.get_logger().info("Navigation resumed")
 
@@ -311,7 +333,13 @@ class Navigator(BaseNavigator):
             self.resume_goal = None
 
             if goal is not None:
-                self.replan(goal)
+                self.goal = goal
+                # The base navigator reports arrival when tracking reaches the goal.
+                # A stop can leave us within tolerance before tracking restarts.
+                if self.state is not None and self.near_goal():
+                    self.nav_success_pub.publish(Bool(data=True))
+                else:
+                    self.replan(goal)
 
     def compute_control(self) -> TurtleBotControl:
         if self.exploration_paused:
