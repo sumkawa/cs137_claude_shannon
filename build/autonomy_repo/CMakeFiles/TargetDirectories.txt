@@ -1,0 +1,9 @@
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/uninstall.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/autonomy_repo_uninstall.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/test.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/edit_cache.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/rebuild_cache.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/list_install_components.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/install.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/install/local.dir
+/home/aa274/autonomy_ws/src/cs137_claude_shannon/build/autonomy_repo/CMakeFiles/install/strip.dir

@@ -219,6 +219,19 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /smoothed_path
       Value: true
+    - Class: rviz_default_plugins/Marker
+      Enabled: true
+      Name: Frontier goal
+      Namespaces:
+        {}
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /frontier_goal_marker
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 246; 245; 244

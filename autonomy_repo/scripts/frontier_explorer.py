@@ -12,6 +12,7 @@ from scipy.signal import convolve2d
 
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import Bool
+from visualization_msgs.msg import Marker
 from asl_tb3_msgs.msg import TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D
 
@@ -54,6 +55,7 @@ class FrontierExplorer(Node):
         self.state_sub = self.create_subscription(TurtleBotState, "/state", self.state_callback, 10)
         self.nav_success_sub = self.create_subscription(Bool, "/nav_success", self.nav_success_callback, 10)
         self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
+        self.goal_marker_pub = self.create_publisher(Marker, "/frontier_goal_marker", 10)
 
         # sends the first goal once map and state have arrived
         self.timer = self.create_timer(1.0, self.timer_callback)
@@ -82,8 +84,34 @@ class FrontierExplorer(Node):
             self.send_next_goal()
 
 
+    def publish_goal_marker(self) -> None:
+        """Show the current frontier goal in RViz: green while exploring, orange while stopped."""
+        marker = Marker()
+        marker.header.frame_id = "map"
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = "frontier_goal"
+        marker.id = 0
+        if self.last_goal is None:
+            marker.action = Marker.DELETE
+        else:
+            marker.type = Marker.SPHERE
+            marker.action = Marker.ADD
+            marker.pose.position.x = float(self.last_goal[0])
+            marker.pose.position.y = float(self.last_goal[1])
+            marker.pose.position.z = 0.05
+            marker.pose.orientation.w = 1.0
+            marker.scale.x = marker.scale.y = marker.scale.z = 0.2
+            marker.color.a = 0.9
+            if self.paused:
+                marker.color.r, marker.color.g, marker.color.b = 1.0, 0.5, 0.0
+            else:
+                marker.color.r, marker.color.g, marker.color.b = 0.0, 0.8, 0.2
+        self.goal_marker_pub.publish(marker)
+
     def timer_callback(self) -> None:
         now = self.get_clock().now().nanoseconds / 1e9
+        # republish so an RViz window opened later still shows the goal
+        self.publish_goal_marker()
 
         if self.paused:
             if self.stop_until is None:
@@ -190,6 +218,7 @@ class FrontierExplorer(Node):
             self.get_logger().info("No usable frontiers: waiting for map update")
             self.done = True
             self.last_goal = None
+            self.publish_goal_marker()
             return
 
         goal_xy = frontier[np.argmin(dists)]
@@ -197,6 +226,7 @@ class FrontierExplorer(Node):
         goal = TurtleBotState(x=float(goal_xy[0]), y=float(goal_xy[1]), theta=float(self.state.theta))
         self.cmd_nav_pub.publish(goal)
         self.goal_active = True
+        self.publish_goal_marker()
         self.get_logger().info(f"New frontier goal: ({goal.x:.2f}, {goal.y:.2f}), "
                                f"{len(frontier)} frontier states remaining")
 

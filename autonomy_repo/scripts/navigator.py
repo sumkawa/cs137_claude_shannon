@@ -6,22 +6,65 @@ from asl_tb3_lib.navigation import BaseNavigator, NavMode, TrajectoryPlan
 from asl_tb3_lib.math_utils import wrap_angle
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D
+from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import Bool
 from scipy.interpolate import splev, splrep
+from scipy.ndimage import distance_transform_edt
+from scipy.signal import convolve2d
 
+
+PREFERRED_CLEARANCE = 0.5   # [m] A* pays extra to pass closer than this to walls or unknown cells
+CLEARANCE_COST = 3.0        # extra cost per meter at zero clearance
+ESCAPE_RADIUS = 0.3         # [m] a start inside the inflated zone may plan out within this radius
+ESCAPE_CLEARANCE = 0.15     # [m] ...through cells at least this far from occupied cell centers
+BODY_CLEARANCE = 0.2        # [m] smoothed path keeps this distance from occupied cell centers
+NARROW_WINDOW = 7           # fallback clearance window [cells] when the 9-cell window finds no path
+
+
+class ClearanceMap(object):
+    """Distance from each map cell to the nearest occupied cell and the nearest unknown cell."""
+
+    def __init__(self, probs, resolution, origin_xy):
+        self.resolution = resolution
+        self.origin_xy = origin_xy
+        self.shape = probs.shape
+        self.to_wall = self.distance_to(probs >= 50)
+        self.to_unknown = self.distance_to(probs < 0)
+
+    def distance_to(self, mask):
+        if not mask.any():
+            return np.full(mask.shape, np.inf)
+        return distance_transform_edt(~mask) * self.resolution
+
+    def lookup(self, grid, x):
+        col = int(np.floor((x[0] - self.origin_xy[0]) / self.resolution))
+        row = int(np.floor((x[1] - self.origin_xy[1]) / self.resolution))
+        if 0 <= row < self.shape[0] and 0 <= col < self.shape[1]:
+            return grid[row, col]
+        return 0.0
+
+    def wall(self, x):
+        return self.lookup(self.to_wall, x)
+
+    def margin(self, x):
+        return min(self.lookup(self.to_wall, x), self.lookup(self.to_unknown, x))
 
 
 class AStar(object):
     """Represents a motion planning problem to be solved using A*"""
 
-    def __init__(self, statespace_lo, statespace_hi, x_init, x_goal, occupancy, resolution=1):
+    def __init__(self, statespace_lo, statespace_hi, x_init, x_goal, occupancy, resolution=1, clearance=None):
         self.statespace_lo = statespace_lo         # state space lower bound (e.g., [-5, -5])
         self.statespace_hi = statespace_hi         # state space upper bound (e.g., [5, 5])
         self.occupancy = occupancy                 # occupancy grid (a DetOccupancyGrid2D object)
         self.resolution = resolution               # resolution of the discretization of state space (cell/m)
-        self.x_offset = x_init                     
+        self.clearance = clearance                 # optional ClearanceMap for wall cost and start escape
+        self.x_offset = x_init
         self.x_init = self.snap_to_grid(x_init)    # initial state
         self.x_goal = self.snap_to_grid(x_goal)    # goal state
+        # After brushing a wall or a map update, the robot can start inside the
+        # inflated zone where none of its neighbors are free. Let it plan out.
+        self.escape = clearance is not None and not occupancy.is_free(np.asarray(self.x_init))
 
         self.closed_set = set()    # the set containing the states that have been visited
         self.open_set = set()      # the set containing the states that are condidate for future expension
@@ -51,10 +94,22 @@ class AStar(object):
         if x[0] < self.statespace_lo[0] or x[1] < self.statespace_lo[1] or x[0] > self.statespace_hi[0] or x[1] > self.statespace_hi[1]:
             return False
 
-        if not self.occupancy.is_free(np.asarray(x)):
-            return False
-        return True
+        if self.occupancy.is_free(np.asarray(x)):
+            return True
+        return (
+            self.escape
+            and self.distance(x, self.x_init) <= ESCAPE_RADIUS
+            and self.clearance.wall(x) >= ESCAPE_CLEARANCE
+        )
         ########## Code ends here ##########
+
+    def step_cost(self, x1, x2):
+        """Path length, plus a penalty for passing close to walls or unknown cells."""
+        cost = self.distance(x1, x2)
+        if self.clearance is None:
+            return cost
+        shortfall = max(0.0, 1.0 - self.clearance.margin(x2) / PREFERRED_CLEARANCE)
+        return cost * (1.0 + CLEARANCE_COST * shortfall)
 
     def distance(self, x1, x2):
         """
@@ -160,7 +215,7 @@ class AStar(object):
             for x_neigh in self.get_neighbors(x_current):
                 if x_neigh in self.closed_set:
                     continue
-                tentative = self.cost_to_arrive[x_current] + self.distance(x_current, x_neigh)
+                tentative = self.cost_to_arrive[x_current] + self.step_cost(x_current, x_neigh)
                 if x_neigh not in self.open_set:
                     self.open_set.add(x_neigh)
                 elif tentative > self.cost_to_arrive[x_neigh]:
@@ -227,6 +282,9 @@ class Navigator(BaseNavigator):
 
         self.v_desired = 0.15
         self.spline_alpha = 0.05
+        self.clearance = None
+        self.narrow_occupancy = None
+        self.plan_window = 9
 
     def compute_heading_control(self, state : TurtleBotState, goal : TurtleBotState) -> TurtleBotControl:
         err = wrap_angle(goal.theta - state.theta)
@@ -259,7 +317,8 @@ class Navigator(BaseNavigator):
         a = u1 * np.cos(th) + u2 * np.sin(th)
         om = (-u1 * np.sin(th) + u2 * np.cos(th)) / self.V_prev
 
-        V = self.V_prev + dt * a
+        # The command is clipped to v_max, so keep the integrated speed consistent with it.
+        V = float(np.clip(self.V_prev + dt * a, 0.0, self.v_max))
 
         self.t_prev = t
         self.V_prev = V
@@ -271,11 +330,35 @@ class Navigator(BaseNavigator):
 
         return msg
 
+    def make_astar(self, start, goal, occupancy, resolution, horizon) -> AStar:
+        return AStar(
+            (start[0] - horizon, start[1] - horizon), (start[0] + horizon, start[1] + horizon),
+            tuple(start), tuple(goal), occupancy, resolution, clearance=self.clearance,
+        )
+
     def compute_trajectory_plan(self, state : TurtleBotState, goal : TurtleBotState, occupancy : StochOccupancyGrid2D, resolution : float, horizon : float) -> TrajectoryPlan | None:
-        astar = AStar((state.x - horizon, state.y - horizon), (state.x + horizon, state.y + horizon), (state.x, state.y), (goal.x, goal.y), occupancy, resolution)
-        if not astar.solve() or len(astar.path) < 2:
+        # Wall-edge noise can narrow a 0.55 m corridor below what the 9-cell
+        # window passes; retry with the 7-cell window before giving up.
+        astar = None
+        goal_free = False
+        for grid in (occupancy, self.narrow_occupancy):
+            candidate = self.make_astar((state.x, state.y), (goal.x, goal.y), grid, resolution, horizon)
+            if not candidate.is_free(candidate.x_goal):
+                continue
+            goal_free = True
+            if candidate.solve() and len(candidate.path) >= 2:
+                astar = candidate
+                break
+        if not goal_free:
+            self.get_logger().warn("Goal is outside the planning bounds or blocked after snapping to the grid")
+        if astar is None:
             return None
-        
+        if astar.escape:
+            self.get_logger().warn("Start is inside the wall clearance zone; planning a way out")
+        if astar.occupancy is not occupancy:
+            self.get_logger().info("Planned with the narrow-passage clearance window")
+        self.plan_window = astar.occupancy.window_size
+
         self.V_prev = 0.0
         self.om_prev = 0.0
         self.t_prev = 0.0
@@ -290,8 +373,17 @@ class Navigator(BaseNavigator):
         seg = np.linalg.norm(np.diff(samples, axis=0), axis=1)
         ts = np.concatenate([[0.0], np.cumsum(seg) / self.v_desired])
 
-        path_x_spline = splrep(ts, samples[:, 0], k=3, s=self.spline_alpha)
-        path_y_spline = splrep(ts, samples[:, 1], k=3, s=self.spline_alpha)
+        # Smoothing can cut a corner into a wall the A* path cleared. Fit tighter
+        # until the spline keeps the robot body clear, but stop short of an exact
+        # fit: a sharp corner is harder to track at om_max than a slightly cut one.
+        check_ts = np.arange(0.0, ts[-1], 0.1)
+        for alpha in (self.spline_alpha, self.spline_alpha / 2.0, self.spline_alpha / 5.0, self.spline_alpha / 10.0):
+            path_x_spline = splrep(ts, samples[:, 0], k=3, s=alpha)
+            path_y_spline = splrep(ts, samples[:, 1], k=3, s=alpha)
+            xs = splev(check_ts, path_x_spline)
+            ys = splev(check_ts, path_y_spline)
+            if all(self.clearance.wall((x, y)) >= BODY_CLEARANCE for x, y in zip(xs, ys)):
+                break
 
         return TrajectoryPlan(
             path=path,
@@ -299,6 +391,41 @@ class Navigator(BaseNavigator):
             path_y_spline=path_y_spline,
             duration=ts[-1],
         )
+
+    def map_callback(self, msg: OccupancyGrid) -> None:
+        probs = np.asarray(msg.data, dtype=np.int16).reshape(msg.info.height, msg.info.width)
+        # The robot's map has single occupied cells scattered through free space.
+        # Under the 9-cell clearance window each one blocks a 0.45 m square and
+        # can seal a corridor, so drop occupied cells with no occupied neighbor.
+        occupied = (probs >= 50).astype(int)
+        neighbors = convolve2d(occupied, np.ones((3, 3)), mode="same") - occupied
+        probs = np.where((occupied == 1) & (neighbors == 0), 0, probs)
+
+        origin = np.array([msg.info.origin.position.x, msg.info.origin.position.y])
+        self.clearance = ClearanceMap(probs, msg.info.resolution, origin)
+        grid = lambda window: StochOccupancyGrid2D(
+            resolution=msg.info.resolution,
+            size_xy=np.array([msg.info.width, msg.info.height]),
+            origin_xy=origin,
+            window_size=window,
+            probs=probs,
+        )
+        self.occupancy = grid(9)
+        self.narrow_occupancy = grid(NARROW_WINDOW)
+
+        # Replan if the new map blocks the current plan, using the planner's own rule
+        # so a plan that escapes the clearance zone is not rejected on every update.
+        if self.is_planned and self.plan is not None:
+            path = self.plan.path
+            checker = self.make_astar(
+                path[0], path[-1],
+                self.narrow_occupancy if self.plan_window == NARROW_WINDOW else self.occupancy,
+                self.get_parameter("plan_resolution").value,
+                self.get_parameter("plan_horizon").value,
+            )
+            if not all(checker.is_free(tuple(s)) for s in path[1:]):
+                self.is_planned = False
+                self.replan(self.goal)
 
     def replan(self, goal: TurtleBotState) -> None:
         if self.exploration_paused:

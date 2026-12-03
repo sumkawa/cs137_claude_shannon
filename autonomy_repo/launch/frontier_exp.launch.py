@@ -34,10 +34,13 @@ def generate_launch_description():
             ],
         ),
 
-        # RViz to watch the map being built
+        # RViz to watch the map, planned paths and current frontier goal
         IncludeLaunchDescription(
             PathJoinSubstitution([FindPackageShare("asl_tb3_sim"), "launch", "rviz.launch.py"]),
-            launch_arguments={"use_sim_time": use_sim_time}.items(),
+            launch_arguments={
+                "config": PathJoinSubstitution([FindPackageShare("autonomy_repo"), "rviz", "default.rviz"]),
+                "use_sim_time": use_sim_time,
+            }.items(),
         ),
 
         # publishes /state from TF
