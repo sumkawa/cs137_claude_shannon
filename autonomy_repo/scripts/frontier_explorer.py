@@ -31,8 +31,8 @@ class FrontierExplorer(Node):
         self.pause_pub = self.create_publisher(Bool, "/exploration_pause", 10)
         
         # parameters
-        self.declare_parameter("window_size", 13)       # frontier window side length [cells]
-        self.declare_parameter("min_goal_dist", 0.5)    # ignore frontiers closer than this [m]
+        self.declare_parameter("window_size", 9)       # frontier window side length [cells]
+        self.declare_parameter("min_goal_dist", 0.25)    # ignore frontiers closer than this [m]
         self.declare_parameter("fail_radius", 0.5)      # skip frontiers near goals that failed [m]
 
         self.occupancy = None
@@ -85,7 +85,6 @@ class FrontierExplorer(Node):
             now = self.get_clock().now().nanoseconds / 1e9
             if now < self.stop_until:
                 return
-
             self.stop_until = None
             self.pause_pub.publish(Bool(data=False))
             self.get_logger().info("Resuming exploration")
