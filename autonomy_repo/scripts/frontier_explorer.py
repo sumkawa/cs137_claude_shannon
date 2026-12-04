@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Frontier exploration node.
 
-Listens to /map, /state and /nav_success, picks the closest valid frontier
-state and sends it to the navigator on /cmd_nav. Pauses for stop signs
-and ends exploration when Rudolph is detected.
+Sends the closest usable frontier to the navigator on /cmd_nav. When no
+frontier is available, it tries an unvisited spot in known open space.
+Pauses for stop signs and ends exploration when Rudolph is detected.
 """
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from scipy.ndimage import minimum_filter
 from scipy.signal import convolve2d
 
 from nav_msgs.msg import OccupancyGrid
@@ -41,6 +42,7 @@ class FrontierExplorer(Node):
         self.occupancy = None
         self.state = None
         self.pending_goal = None
+        self.visited_open_goals = []
         self.failed_goals = []
         self.failed_goal_timeout = 8.0
 
@@ -68,10 +70,13 @@ class FrontierExplorer(Node):
     def nav_success_callback(self, msg: Bool) -> None:
         if self.pending_goal is None:
             return
+        goal, is_fallback = self.pending_goal
         if not msg.data:
-            self.get_logger().warn("Navigation failed, trying a different frontier")
+            self.get_logger().warn("Navigation failed, trying a different goal")
             now = self.get_clock().now().nanoseconds / 1e9
-            self.failed_goals.append((self.pending_goal, now))
+            self.failed_goals.append((goal, now))
+        elif is_fallback:
+            self.visited_open_goals.append(goal)
         self.pending_goal = None
 
     def timer_callback(self) -> None:
@@ -114,7 +119,7 @@ class FrontierExplorer(Node):
 
     # ---------------- exploration ----------------
     def explore(self) -> np.ndarray:
-        """Frontier states using the HW4 Problem 2 heuristics."""
+        """Find frontier cells using the HW4 Problem 2 heuristics."""
         window_size = self.get_parameter("window_size").value
         kernel = np.ones((window_size, window_size))
         n = float(window_size ** 2)
@@ -129,15 +134,35 @@ class FrontierExplorer(Node):
         n_occupied = convolve2d(occupied, kernel, mode="same", boundary="fill", fillvalue=0)
         n_free = convolve2d(free, kernel, mode="same", boundary="fill", fillvalue=0)
 
-        valid = (free > 0) & (n_unknown >= 0.2 * n) & (n_occupied == 0) & (n_free >= 0.3 * n)
-        rows, cols = np.where(valid)
-        return self.occupancy.grid2state(np.stack([cols, rows], axis=1)) + self.occupancy.resolution / 2
+        return (free > 0) & (n_unknown >= 0.2 * n) & (n_occupied == 0) & (n_free >= 0.3 * n)
+
+    def goal_candidates(self, cells: np.ndarray, current: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        rows, cols = np.where(cells)
+        points = self.occupancy.grid2state(np.stack([cols, rows], axis=1)) + self.occupancy.resolution / 2
+        distances = np.linalg.norm(points - current, axis=1)
+        keep = distances >= self.get_parameter("min_goal_dist").value
+        fail_radius = self.get_parameter("fail_radius").value
+        for failed_goal, _ in self.failed_goals:
+            keep &= np.linalg.norm(points - failed_goal, axis=1) >= fail_radius
+        return points[keep], distances[keep]
+
+    def open_space_goal(self, current: np.ndarray) -> np.ndarray | None:
+        # Require the entire clearance window to be known free, including at map edges.
+        clear = minimum_filter(self.occupancy.probs == 0, size=self.occupancy.window_size, mode="constant")
+        points, distances = self.goal_candidates(clear, current)
+        spacing = 0.75  # Move far enough to give LiDAR a different viewpoint [m].
+        keep = np.ones(len(points), dtype=bool)
+        for visited_goal in self.visited_open_goals:
+            keep &= np.linalg.norm(points - visited_goal, axis=1) >= spacing
+        points, distances = points[keep], distances[keep]
+        if len(points):
+            return points[np.argmin(np.abs(distances - spacing))]
+        return None
 
     def send_next_goal(self) -> None:
         if self.occupancy is None or self.state is None or not self.cmd_nav_pub.get_subscription_count():
             return
 
-        frontier = self.explore()
         current = np.array([self.state.x, self.state.y])
 
         now = self.get_clock().now().nanoseconds / 1e9
@@ -147,22 +172,18 @@ class FrontierExplorer(Node):
             if now - failed_at < self.failed_goal_timeout
         ]
 
-        dists = np.linalg.norm(frontier - current, axis=1)
-        keep = dists >= self.get_parameter("min_goal_dist").value
-        fail_radius = self.get_parameter("fail_radius").value
-        for failed_goal, _ in self.failed_goals:
-            keep &= np.linalg.norm(frontier - failed_goal, axis=1) >= fail_radius
-        frontier, dists = frontier[keep], dists[keep]
-        if len(frontier) == 0:
-            self.get_logger().info("No usable frontiers on the current map; retrying", throttle_duration_sec=5.0)
+        frontier, distances = self.goal_candidates(self.explore(), current)
+        is_fallback = len(frontier) == 0
+        goal_xy = self.open_space_goal(current) if is_fallback else frontier[np.argmin(distances)]
+        if goal_xy is None:
+            self.get_logger().info("No usable frontier or unvisited open space; retrying", throttle_duration_sec=5.0)
             return
 
-        goal_xy = frontier[np.argmin(dists)]
-        self.pending_goal = goal_xy
+        self.pending_goal = (goal_xy, is_fallback)
         goal = TurtleBotState(x=float(goal_xy[0]), y=float(goal_xy[1]), theta=float(self.state.theta))
         self.cmd_nav_pub.publish(goal)
-        self.get_logger().info(f"New frontier goal: ({goal.x:.2f}, {goal.y:.2f}), "
-                               f"{len(frontier)} frontier states remaining")
+        kind = "open-space fallback" if is_fallback else "frontier"
+        self.get_logger().info(f"New {kind} goal: ({goal.x:.2f}, {goal.y:.2f})")
 
 
 def main(args=None):
