@@ -2,7 +2,7 @@
 
 import rclpy
 import numpy as np
-from asl_tb3_lib.navigation import BaseNavigator, TrajectoryPlan
+from asl_tb3_lib.navigation import BaseNavigator, NavMode, TrajectoryPlan
 from asl_tb3_lib.math_utils import wrap_angle
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D
@@ -17,7 +17,7 @@ class AStar(object):
     def __init__(self, statespace_lo, statespace_hi, x_init, x_goal, occupancy, resolution=1):
         self.statespace_lo = statespace_lo         # state space lower bound (e.g., [-5, -5])
         self.statespace_hi = statespace_hi         # state space upper bound (e.g., [5, 5])
-        self.occupancy = occupancy                 # occupancy grid (a DetOccupancyGrid2D object)
+        self.occupancy = occupancy
         self.resolution = resolution               # resolution of the discretization of state space (cell/m)
         self.x_offset = x_init                     
         self.x_init = self.snap_to_grid(x_init)    # initial state
@@ -37,24 +37,16 @@ class AStar(object):
         self.path = None        # the final path as a list of states
 
     def is_free(self, x):
-        """
-        Checks if a give state x is free, meaning it is inside the bounds of the map and
-        is not inside any obstacle.
-        Inputs:
-            x: state tuple
-        Output:
-            Boolean True/False
-        Hint: self.occupancy is a DetOccupancyGrid2D object, take a look at its methods for what might be
-              useful here
-        """
-        ########## Code starts here ##########
+        """Require a known free map cell with clearance from obstacles."""
         if x[0] < self.statespace_lo[0] or x[1] < self.statespace_lo[1] or x[0] > self.statespace_hi[0] or x[1] > self.statespace_hi[1]:
             return False
 
-        if not self.occupancy.is_free(np.asarray(x)):
+        point = np.asarray(x)
+        grid = self.occupancy
+        col, row = np.floor((point - grid.origin_xy) / grid.resolution).astype(int)
+        if not (0 <= col < grid.size_xy[0] and 0 <= row < grid.size_xy[1]):
             return False
-        return True
-        ########## Code ends here ##########
+        return 0 <= grid.probs[row, col] < 50 and grid.is_free(point)
 
     def distance(self, x1, x2):
         """
@@ -272,7 +264,7 @@ class Navigator(BaseNavigator):
 
     def compute_trajectory_plan(self, state : TurtleBotState, goal : TurtleBotState, occupancy : StochOccupancyGrid2D, resolution : float, horizon : float) -> TrajectoryPlan | None:
         astar = AStar((state.x - horizon, state.y - horizon), (state.x + horizon, state.y + horizon), (state.x, state.y), (goal.x, goal.y), occupancy, resolution)
-        if not astar.solve() or len(astar.path) < 4:
+        if not astar.is_free(astar.x_goal) or not astar.solve() or len(astar.path) < 2:
             return None
         
         self.V_prev = 0.0
@@ -280,11 +272,16 @@ class Navigator(BaseNavigator):
         self.t_prev = 0.0
 
         path = np.asarray(astar.path)
-        seg = np.linalg.norm(np.diff(path, axis=0), axis=1)
+        samples = path
+        if len(path) < 4:
+            # The tracker needs a cubic spline even on a short path.
+            segments = np.linspace(path[:-1], path[1:], 3, endpoint=False, axis=1)
+            samples = np.vstack((segments.reshape(-1, 2), path[-1]))
+        seg = np.linalg.norm(np.diff(samples, axis=0), axis=1)
         ts = np.concatenate([[0.0], np.cumsum(seg) / self.v_desired])
 
-        path_x_spline = splrep(ts, path[:, 0], k=3, s=self.spline_alpha)
-        path_y_spline = splrep(ts, path[:, 1], k=3, s=self.spline_alpha)
+        path_x_spline = splrep(ts, samples[:, 0], k=3, s=self.spline_alpha)
+        path_y_spline = splrep(ts, samples[:, 1], k=3, s=self.spline_alpha)
 
         return TrajectoryPlan(
             path=path,
@@ -293,13 +290,26 @@ class Navigator(BaseNavigator):
             duration=ts[-1],
         )
 
+    def replan(self, goal: TurtleBotState) -> None:
+        if self.exploration_paused:
+            self.resume_goal = goal
+            return
+        if self.state is None or self.occupancy is None:
+            self.get_logger().warn("Cannot plan before map and pose are available")
+            self.nav_success_pub.publish(Bool(data=False))
+            return
+
+        self.switch_mode(NavMode.IDLE)
+        super().replan(goal)
+
     def pause_callback(self, msg: Bool) -> None:
         if msg.data and not self.exploration_paused:
             self.exploration_paused = True
 
-            # Only remember a goal if navigation was active.
-            self.resume_goal = self.goal if self.is_planned else None
-
+            if self.mode in (NavMode.ALIGN, NavMode.TRACK):
+                self.resume_goal = self.goal
+            self.is_planned = False
+            self.switch_mode(NavMode.IDLE)
             self.stop()
             self.get_logger().info("Navigation paused")
 
@@ -310,7 +320,13 @@ class Navigator(BaseNavigator):
             goal = self.resume_goal
             self.resume_goal = None
 
-            if goal is not None:
+            if goal is None:
+                return
+            self.goal = goal
+            if self.state is not None and self.near_goal():
+                # The base navigator reports arrival only from TRACK.
+                self.nav_success_pub.publish(Bool(data=True))
+            else:
                 self.replan(goal)
 
     def compute_control(self) -> TurtleBotControl:

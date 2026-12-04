@@ -11,6 +11,8 @@
   
   <exec_depend>asl_tb3_lib</exec_depend>
   <exec_depend>asl_tb3_msgs</exec_depend>
+  <exec_depend>asl_tb3_driver</exec_depend>
+  <exec_depend>image_transport</exec_depend>
   <exec_depend>rclpy</exec_depend>
   
   <test_depend>ament_lint_auto</test_depend>

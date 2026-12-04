@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, TimerAction
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -11,6 +12,31 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
+        DeclareLaunchArgument("detect_rudolph", default_value="true"),
+
+        # The robot's stop-sign detector still publishes on /detector_bool.
+        GroupAction(
+            condition=IfCondition(LaunchConfiguration("detect_rudolph")),
+            actions=[
+                Node(
+                    package="image_transport",
+                    executable="republish",
+                    arguments=["compressed", "raw"],
+                    remappings=[("in/compressed", "/image/compressed"), ("out", "/rudolph_image")],
+                ),
+                Node(
+                    package="asl_tb3_driver",
+                    executable="detector.py",
+                    name="rudolph_detector",
+                    parameters=[{
+                        "target_class": "teddy bear",
+                        "target_classes": ["teddy bear"],
+                        "republish_img": False,
+                    }],
+                    remappings=[("/image", "/rudolph_image"), ("/detector_bool", "/rudolph_detected")],
+                ),
+            ],
+        ),
 
         # RViz to watch the map being built
         IncludeLaunchDescription(
@@ -29,7 +55,7 @@ def generate_launch_description():
         Node(
             package="autonomy_repo",
             executable="navigator.py",
-            parameters=[{"use_sim_time": use_sim_time}],
+            parameters=[{"use_sim_time": use_sim_time, "plan_resolution": 0.05}],
         ),
 
         # frontier explorer, delayed so the map and navigator are up first
