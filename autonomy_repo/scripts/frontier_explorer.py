@@ -29,6 +29,11 @@ class FrontierExplorer(Node):
         self.rudolph_sub = self.create_subscription(
             Bool, "/rudolph_detected", self.rudolph_callback, 10
         )
+        self.pedestrian_sub = self.create_subscription(
+            Bool, "/pedestrian_detected", self.pedestrian_callback, 10
+        )
+        self.pedestrian_seen_at = -1e9          # last time a person was in view [s]
+        self.pedestrian_clear_duration = 2.0    # person must be gone this long before moving [s]
         self.sign_clear_since = None
         self.sign_clear_duration = 2.0
 
@@ -91,7 +96,11 @@ class FrontierExplorer(Node):
             if self.stop_until is None:
                 self.pause_pub.publish(Bool(data=True))
                 return
-            if self.rudolph_found or now < self.stop_until:
+            if self.rudolph_found:
+                self.get_logger().info("Found Rudolph! Mission complete.", throttle_duration_sec=3.0)
+                return
+            # Stay stopped at least 5 s, and until no pedestrian has been seen for 2 s.
+            if now < self.stop_until or now - self.pedestrian_seen_at < self.pedestrian_clear_duration:
                 return
 
             self.paused = False
@@ -113,6 +122,15 @@ class FrontierExplorer(Node):
             self.paused = True
             self.pause_pub.publish(Bool(data=True))
             self.get_logger().info("Found Rudolph! Mission complete.")
+
+    def pedestrian_callback(self, msg: Bool) -> None:
+        if not msg.data or self.rudolph_found:
+            return
+        self.pedestrian_seen_at = self.get_clock().now().nanoseconds / 1e9
+        if not self.paused:
+            self.paused = True
+            self.pause_pub.publish(Bool(data=True))
+            self.get_logger().info("Pedestrian detected; waiting until they leave")
 
     def detector_callback(self, msg: Bool) -> None:
         if self.paused:

@@ -36,6 +36,17 @@ def generate_launch_description():
                     }],
                     remappings=[("/image", "/rudolph_image"), ("/detector_bool", "/rudolph_detected")],
                 ),
+                Node(
+                    package="asl_tb3_driver",
+                    executable="detector.py",
+                    name="pedestrian_detector",
+                    parameters=[{
+                        "target_class": "person",
+                        "target_classes": ["person"],
+                        "republish_img": False,
+                    }],
+                    remappings=[("/image", "/rudolph_image"), ("/detector_bool", "/pedestrian_detected")],
+                ),
             ],
         ),
 
