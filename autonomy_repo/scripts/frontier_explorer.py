@@ -39,7 +39,7 @@ class FrontierExplorer(Node):
         )
         
         # parameters
-        self.declare_parameter("window_size", 13)       # frontier window side length [cells]
+        self.declare_parameter("window_size", 5)       # frontier window side length [cells]
         self.declare_parameter("min_goal_dist", 0.2)    # allow nearby frontiers on the initial map [m]
         self.declare_parameter("fail_radius", 0.2)      # skip frontiers near goals that failed [m]
 
@@ -64,7 +64,7 @@ class FrontierExplorer(Node):
             resolution=msg.info.resolution,
             size_xy=np.array([msg.info.width, msg.info.height]),
             origin_xy=np.array([msg.info.origin.position.x, msg.info.origin.position.y]),
-            window_size=9,
+            window_size=5,
             probs=msg.data,
         )
 

@@ -7,6 +7,7 @@ from asl_tb3_lib.math_utils import wrap_angle
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D
 from std_msgs.msg import Bool
+from nav_msgs.msg import OccupancyGrid
 from scipy.interpolate import splev, splrep
 
 
@@ -206,6 +207,9 @@ class DetOccupancyGrid2D(object):
 
 
 
+ROBOT_WINDOW = 5   # [cells] clearance square for A*, 5 x 0.05 m = 0.25 m
+
+
 class Navigator(BaseNavigator):
     def __init__(self) -> None:
         super().__init__()
@@ -303,6 +307,20 @@ class Navigator(BaseNavigator):
             duration=ts[-1],
         )
 
+    def map_callback(self, msg: OccupancyGrid) -> None:
+        # Same as BaseNavigator, but with a 5-cell (0.25 m) clearance window instead of 9 (0.45 m).
+        self.occupancy = StochOccupancyGrid2D(
+            resolution=msg.info.resolution,
+            size_xy=np.array([msg.info.width, msg.info.height]),
+            origin_xy=np.array([msg.info.origin.position.x, msg.info.origin.position.y]),
+            window_size=ROBOT_WINDOW,
+            probs=msg.data,
+        )
+        # Replan if the new map puts an obstacle on the path we are following.
+        if self.is_planned and not all(self.occupancy.is_free(s) for s in self.plan.path[1:]):
+            self.is_planned = False
+            self.replan(self.goal)
+
     def replan(self, goal: TurtleBotState) -> None:
         if self.exploration_paused:
             self.resume_goal = goal
@@ -320,7 +338,7 @@ class Navigator(BaseNavigator):
         if msg.data:
             if not self.exploration_paused:
                 self.exploration_paused = True
-                if self.mode in (NavMode.ALIGN, NavMode.TRACK):
+                if self.mode != NavMode.IDLE and self.goal is not None:
                     self.resume_goal = self.goal
                 self.is_planned = False
                 self.switch_mode(NavMode.IDLE)
